@@ -12,6 +12,7 @@
 #include <wchar.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 #include "crypto.h"
 
 #pragma comment(lib, "user32.lib")
@@ -31,7 +32,7 @@
 #endif
 
 #define APPNAME             L"Codepad"
-#define VERSION             L"1.0.070"
+#define VERSION             L"1.0.071"
 
 #define CUSTOM_EDIT_CLASS   L"CustomSyntaxEditor"
 #define SETTINGS_DLG_CLASS  L"ThemeSettingsDialog"
@@ -90,6 +91,7 @@
 #define IDM_VIEW_BRACES           1027
 #define IDM_VIEW_STATUSBAR        1028
 #define IDM_VIEW_HIGHLIGHT_GUIDES 1029
+#define IDM_VIEW_WORDWRAP         1032
 
 // Menu IDs - Indentation
 #define IDM_INDENT_SIZE_2    1060
@@ -342,7 +344,15 @@ typedef struct {
     BOOL highlightIndentGuides;
     BOOL showBraceMatch;
     BOOL showLineNumbers;
+    BOOL wordWrap;
     BOOL showStatusBar;
+    int* wrapRowOffsets;
+    int wrapCacheCapacity;
+    int wrapCacheCols;
+    int wrapCacheLineCount;
+    BOOL wrapCacheDirty;
+    BOOL hasPreferredVisCol;
+    int preferredVisCol;
     int tabSize;
     BOOL useSpaces;
     int encodingIdx;
@@ -472,6 +482,20 @@ static void Editor_ConvertIndentation(EditorState* s, int oldTabSize, int newTab
 static void UpdateCodeBlocks(EditorState* s);
 static void PaintIndentGuides(HDC hdc, EditorState* s, int lineIdx, int y, const Theme* theme, int activeBlockIdx);
 static void PaintSyntaxLine(HDC hdc, EditorState* s, int lineIdx, int y, RECT* clientRc, const Theme* theme, int activeBlockIdx);
+static void PaintSyntaxLineRange(HDC hdc, EditorState* s, int lineIdx, int y, RECT* clientRc, const Theme* theme, int activeBlockIdx, size_t segStart, size_t segEnd, BOOL drawIndentGuides, BOOL useWrap);
+static void InvalidateWrapCache(EditorState* s);
+static int GetWrapCols(HWND hwnd, const EditorState* s);
+static BOOL EnsureWrapCache(EditorState* s, int wrapCols);
+static int GetTotalVisualLines(EditorState* s, int wrapCols);
+static void VisualRowToLogical(EditorState* s, int wrapCols, int visRow, int* outRow, int* outSubRow);
+static void LogicalToVisual(EditorState* s, int wrapCols, TextPos pos, int* outVisRow, int* outVisCol);
+static void GetLineSegment(const EditorState* s, int wrapCols, int row, int subRow, size_t* outStart, size_t* outEnd);
+static BOOL LogicalToVisualCached(const EditorState* s, TextPos pos, int* outVisRow, int* outVisCol);
+static void CaptureWrapAnchor(const EditorState* s, int oldCharH, BOOL* outHasCaretAnchor, int* outCaretScreenY, int* outTopLogRow, int* outTopSubRow);
+static void AnchorScrollOnWrapChange(HWND hwnd, EditorState* s, int newWrapCols, BOOL hadOldCaretAnchor, int oldCaretScreenY, int oldCharH, int oldVisLines, int fallbackTopLogRow, int fallbackTopSubRow);
+static int CaptureTopLogicalRow(EditorState* s);
+static void ToggleWordWrap(HWND hwnd, EditorState* s);
+static void ToggleLineNumbers(HWND hwnd, EditorState* s);
 static void ShowContextMenu(HWND hwnd, EditorState* s, int screenX, int screenY);
 static void ShowThemeSettingsDialog(HWND hwndParent, EditorState* s);
 static void ShowFindDialog(HWND hwndParent, EditorState* s);
@@ -1080,6 +1104,7 @@ static void Tool_Decrypt(HWND hwndEditor, EditorState* s)
     s->caret.row = s->lineCount - 1;
     s->caret.col = (int64_t)s->lines[s->caret.row].length;
     s->preferredCol = s->caret.col;
+    s->hasPreferredVisCol = FALSE;
     ClearSelection(s);
     EnsureCaretVisible(hwndEditor, s);
     // ---------------------------------------------------
@@ -1166,6 +1191,7 @@ static void PushUndo(EditorState* s) {
     UndoStack_PushInternal(&s->undoStack, s);
     UndoStack_Clear(&s->redoStack);
     s->docVersion = ++g_docVersionCounter;
+    InvalidateWrapCache(s);
 }
 
 static void Editor_Undo(HWND hwnd, EditorState* s) {
@@ -1188,20 +1214,29 @@ static void Editor_Undo(HWND hwnd, EditorState* s) {
     s->docVersion = step.docVersion;
     s->isModified = (s->docVersion != s->savedVersion);
     
+    s->hasPreferredVisCol = FALSE;
     // 2. Check if the restored caret is already visible in the user's viewport
     RECT rc;
     GetClientRect(hwnd, &rc);
     int charH = (s->charHeight > 0) ? s->charHeight : 18;
-    int caretY = (s->caret.row * charH) - prevScrollY;
+    int caretVisRow = s->caret.row;
+    if (s->wordWrap) {
+        int wrapCols = GetWrapCols(hwnd, s);
+        if (wrapCols > 0) {
+            int tmpCol = 0;
+            LogicalToVisual(s, wrapCols, s->caret, &caretVisRow, &tmpCol);
+        }
+    }
+    int caretY = (caretVisRow * charH) - prevScrollY;
     BOOL isCaretVisible = (caretY >= 0 && (caretY + charH) <= rc.bottom);
 
     if (isCaretVisible) {
         // KEEP EXACT VIEWPORT (Zero jump)
-        s->scrollX = prevScrollX;
+        s->scrollX = s->wordWrap ? 0 : prevScrollX;
         s->scrollY = prevScrollY;
     } else {
         // Off-screen: Restore previous view and ensure it's visible
-        s->scrollX = step.scrollX;
+        s->scrollX = s->wordWrap ? 0 : step.scrollX;
         s->scrollY = step.scrollY;
         EnsureCaretVisible(hwnd, s);
     }
@@ -1236,20 +1271,29 @@ static void Editor_Redo(HWND hwnd, EditorState* s) {
     s->docVersion = step.docVersion;
     s->isModified = (s->docVersion != s->savedVersion);
     
+    s->hasPreferredVisCol = FALSE;
     // 2. Check if the restored caret is already visible in the user's viewport
     RECT rc;
     GetClientRect(hwnd, &rc);
     int charH = (s->charHeight > 0) ? s->charHeight : 18;
-    int caretY = (s->caret.row * charH) - prevScrollY;
+    int caretVisRow = s->caret.row;
+    if (s->wordWrap) {
+        int wrapCols = GetWrapCols(hwnd, s);
+        if (wrapCols > 0) {
+            int tmpCol = 0;
+            LogicalToVisual(s, wrapCols, s->caret, &caretVisRow, &tmpCol);
+        }
+    }
+    int caretY = (caretVisRow * charH) - prevScrollY;
     BOOL isCaretVisible = (caretY >= 0 && (caretY + charH) <= rc.bottom);
 
     if (isCaretVisible) {
         // KEEP EXACT VIEWPORT (Zero jump)
-        s->scrollX = prevScrollX;
+        s->scrollX = s->wordWrap ? 0 : prevScrollX;
         s->scrollY = prevScrollY;
     } else {
         // Off-screen: Restore previous view and ensure it's visible
-        s->scrollX = step.scrollX;
+        s->scrollX = s->wordWrap ? 0 : step.scrollX;
         s->scrollY = step.scrollY;
         EnsureCaretVisible(hwnd, s);
     }
@@ -1352,8 +1396,10 @@ static void UpdateTitle(EditorState* s) {
 }
 
 static void RecalculateGutter(EditorState* s) {
+    int oldGutter = s->gutterWidth;
     if (!s->showLineNumbers) {
         s->gutterWidth = 0;
+        if (oldGutter != 0) InvalidateWrapCache(s);
         return;
     }
     int digits = 1;
@@ -1361,6 +1407,7 @@ static void RecalculateGutter(EditorState* s) {
     while (temp >= 10) { digits++; temp /= 10; }
     if (digits < 3) digits = 3;
     s->gutterWidth = (digits + 2) * s->charWidth;
+    if (oldGutter != s->gutterWidth) InvalidateWrapCache(s);
 }
 
 static void RecalculateMaxCols(EditorState* s) {
@@ -1370,9 +1417,20 @@ static void RecalculateMaxCols(EditorState* s) {
             s->maxCols = (int64_t)s->lines[i].length;
         }
     }
+    InvalidateWrapCache(s);
 }
 
 static void RecreateEditorFont(HWND hwnd, EditorState* s) {
+    int oldCharH = (s->charHeight > 0) ? s->charHeight : 18;
+    int oldVisLines = (s->visibleLines > 0) ? s->visibleLines : 1;
+    BOOL hadOldCaretAnchor = FALSE;
+    int oldCaretScreenY = 0;
+    int topLogRow = 0;
+    int topSubRow = 0;
+    if (s->wordWrap) {
+        CaptureWrapAnchor(s, oldCharH, &hadOldCaretAnchor, &oldCaretScreenY, &topLogRow, &topSubRow);
+    }
+
     if (s->hFont) DeleteObject(s->hFont);
     HDC hdc = GetDC(hwnd);
     int logPixelsY = GetDeviceCaps(hdc, LOGPIXELSY);
@@ -1403,6 +1461,14 @@ static void RecreateEditorFont(HWND hwnd, EditorState* s) {
     ReleaseDC(hwnd, hdc);
 
     RecalculateGutter(s);
+    if (s->wordWrap) {
+        int newWrapCols = GetWrapCols(hwnd, s);
+        if (newWrapCols > 0) {
+            AnchorScrollOnWrapChange(hwnd, s, newWrapCols, hadOldCaretAnchor,
+                                     oldCaretScreenY, oldCharH, oldVisLines,
+                                     topLogRow, topSubRow);
+        }
+    }
     UpdateScrollbars(hwnd, s);
 
     if (GetFocus() == hwnd) {
@@ -1497,6 +1563,7 @@ static BOOL Editor_InsertLine(EditorState* s, int row) {
     }
     Line_Init(&s->lines[row]);
     s->lineCount++;
+    InvalidateWrapCache(s);
     return TRUE;
 }
 
@@ -1505,6 +1572,7 @@ static void Editor_DeleteLine(EditorState* s, int row) {
     Line_FreeText(&s->lines[row]);
     memmove(&s->lines[row], &s->lines[row + 1], (size_t)(s->lineCount - row - 1) * sizeof(Line));
     s->lineCount--;
+    InvalidateWrapCache(s);
     RecalculateGutter(s);
 }
 
@@ -1527,6 +1595,8 @@ static void Editor_ClearAll(EditorState* s) {
     ClearSelection(s);
     s->scrollX = 0;
     s->scrollY = 0;
+    s->hasPreferredVisCol = FALSE;
+    InvalidateWrapCache(s);
     RecalculateGutter(s);
 }
 
@@ -1854,8 +1924,8 @@ static void Editor_DeleteSelection(EditorState* s) {
     SetModified(s, TRUE);
 }
 
-static void Editor_Copy(HWND hwnd, EditorState* s) {
-    if (!HasSelection(s)) return;
+static BOOL Editor_Copy(HWND hwnd, EditorState* s) {
+    if (!HasSelection(s)) return FALSE;
     TextPos start, end;
     GetSelectionRange(s, &start, &end);
 
@@ -1868,9 +1938,13 @@ static void Editor_Copy(HWND hwnd, EditorState* s) {
     }
 
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (totalLen + 1) * sizeof(wchar_t));
-    if (!hMem) return;
+    if (!hMem) return FALSE;
 
     wchar_t* cur = (wchar_t*)GlobalLock(hMem);
+    if (!cur) {
+        GlobalFree(hMem);
+        return FALSE;
+    }
     for (int r = start.row; r <= end.row; r++) {
         size_t c1 = (r == start.row) ? (size_t)start.col : 0;
         size_t c2 = (r == end.row) ? (size_t)end.col : s->lines[r].length;
@@ -1887,16 +1961,23 @@ static void Editor_Copy(HWND hwnd, EditorState* s) {
     *cur = L'\0';
     GlobalUnlock(hMem);
 
-    if (OpenClipboard(hwnd)) {
-        EmptyClipboard();
-        SetClipboardData(CF_UNICODETEXT, hMem);
-        CloseClipboard();
+    if (!OpenClipboard(hwnd)) {
+        GlobalFree(hMem);
+        return FALSE;
     }
+    EmptyClipboard();
+    BOOL ok = (SetClipboardData(CF_UNICODETEXT, hMem) != NULL);
+    CloseClipboard();
+    if (!ok) {
+        GlobalFree(hMem);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void Editor_Cut(HWND hwnd, EditorState* s) {
     if (!HasSelection(s)) return;
-    Editor_Copy(hwnd, s);
+    if (!Editor_Copy(hwnd, s)) return;
     Editor_DeleteSelection(s);
     UpdateCodeBlocks(s);
     FindMatchingBrace(s);
@@ -2000,16 +2081,28 @@ static void Editor_Paste(HWND hwnd, EditorState* s) {
 }
 
 // Search Logic
+static BOOL TextRangeEqual(const wchar_t* a, const wchar_t* b, size_t len, BOOL matchCase) {
+    if (len == 0) return TRUE;
+    if (!a || !b) return FALSE;
+    if (matchCase) return (wcsncmp(a, b, len) == 0);
+    if (len > (size_t)INT_MAX) return FALSE;
+    return (CompareStringOrdinal(a, (int)len, b, (int)len, TRUE) == CSTR_EQUAL);
+}
+
+static BOOL IsSearchWordChar(wchar_t c) {
+    return IsCharAlphaNumericW(c) || (c == L'_');
+}
+
 static int FindStringInLine(const wchar_t* lineText, size_t lineLen, const wchar_t* pattern, size_t patLen, size_t startCol, BOOL matchCase, BOOL wholeWord, BOOL forward) {
-    if (patLen == 0 || lineLen < patLen) return -1;
+    if (patLen == 0 || lineLen < patLen || !lineText || !pattern) return -1;
 
     if (forward) {
         if (startCol > lineLen - patLen) return -1;
         for (size_t c = startCol; c <= lineLen - patLen; c++) {
-            BOOL match = matchCase ? (wcsncmp(&lineText[c], pattern, patLen) == 0) : (_wcsnicmp(&lineText[c], pattern, patLen) == 0);
+            BOOL match = TextRangeEqual(&lineText[c], pattern, patLen, matchCase);
             if (match && wholeWord) {
-                if (c > 0 && IsIdentChar(lineText[c - 1])) match = FALSE;
-                if (c + patLen < lineLen && IsIdentChar(lineText[c + patLen])) match = FALSE;
+                if (c > 0 && IsSearchWordChar(lineText[c - 1])) match = FALSE;
+                if (c + patLen < lineLen && IsSearchWordChar(lineText[c + patLen])) match = FALSE;
             }
             if (match) return (int)c;
         }
@@ -2017,10 +2110,10 @@ static int FindStringInLine(const wchar_t* lineText, size_t lineLen, const wchar
         size_t maxStart = (startCol < lineLen - patLen) ? startCol : (lineLen - patLen);
         for (size_t c = maxStart + 1; c > 0; c--) {
             size_t idx = c - 1;
-            BOOL match = matchCase ? (wcsncmp(&lineText[idx], pattern, patLen) == 0) : (_wcsnicmp(&lineText[idx], pattern, patLen) == 0);
+            BOOL match = TextRangeEqual(&lineText[idx], pattern, patLen, matchCase);
             if (match && wholeWord) {
-                if (idx > 0 && IsIdentChar(lineText[idx - 1])) match = FALSE;
-                if (idx + patLen < lineLen && IsIdentChar(lineText[idx + patLen])) match = FALSE;
+                if (idx > 0 && IsSearchWordChar(lineText[idx - 1])) match = FALSE;
+                if (idx + patLen < lineLen && IsSearchWordChar(lineText[idx + patLen])) match = FALSE;
             }
             if (match) return (int)idx;
         }
@@ -2261,12 +2354,31 @@ static BOOL LoadFileContent(HWND hwnd, EditorState* s, const wchar_t* path) {
                 }
             }
 
-            int destCap = (int)CHUNK_SIZE;
-            int chars = MultiByteToWideChar(enc->codePage, 0, (const char*)chunk, (int)validBytes, wbuffer + wideOffset, destCap);
-            if (chars <= 0 && enc->codePage != CP_ACP) {
-                chars = MultiByteToWideChar(CP_ACP, 0, (const char*)chunk, (int)validBytes, wbuffer + wideOffset, destCap);
+            UINT usedCp = enc->codePage;
+            int needed = MultiByteToWideChar(usedCp, 0, (const char*)chunk, (int)validBytes, NULL, 0);
+            if (needed <= 0 && usedCp != CP_ACP) {
+                usedCp = CP_ACP;
+                needed = MultiByteToWideChar(usedCp, 0, (const char*)chunk, (int)validBytes, NULL, 0);
             }
-            if (chars > 0) wideOffset += (size_t)chars;
+            if (needed > 0) {
+                if (wideOffset + (size_t)needed + 2 > maxChars) {
+                    size_t newMax = wideOffset + (size_t)needed + 1024;
+                    wchar_t* newBuf = (wchar_t*)realloc(wbuffer, (newMax + 2) * sizeof(wchar_t));
+                    if (!newBuf) {
+                        free(chunk);
+                        free(wbuffer);
+                        CloseHandle(hFile);
+                        MessageBoxW(hwnd ? hwnd : s->hwndMain, L"Out of memory expanding document buffer.", L"Open Error", MB_OK | MB_ICONERROR);
+                        return FALSE;
+                    }
+                    wbuffer = newBuf;
+                    maxChars = newMax;
+                }
+                size_t remCap = maxChars - wideOffset;
+                int destCap = (remCap > (size_t)INT_MAX) ? INT_MAX : (int)remCap;
+                int chars = MultiByteToWideChar(usedCp, 0, (const char*)chunk, (int)validBytes, wbuffer + wideOffset, destCap);
+                if (chars > 0) wideOffset += (size_t)chars;
+            }
             totalFileBytesProcessed += validBytes;
         }
 
@@ -2412,6 +2524,9 @@ static BOOL SaveFileContent(HWND hwnd, EditorState* s, const wchar_t* path) {
                 while (srcOff < len) {
                     size_t slice = len - srcOff;
                     if (slice > 8192) slice = 8192;
+                    if (slice > 1 && srcOff + slice < len && IS_HIGH_SURROGATE(pText[srcOff + slice - 1])) {
+                        slice--;
+                    }
                     int mbBytes = WideCharToMultiByte(enc->codePage, 0, pText + srcOff, (int)slice, chunkBuf + chunkLen, 65536, NULL, NULL);
                     if (mbBytes > 0) chunkLen += (size_t)mbBytes;
                     srcOff += slice;
@@ -2452,10 +2567,9 @@ static BOOL SaveFileContent(HWND hwnd, EditorState* s, const wchar_t* path) {
 
     if (tempPath[0] != L'\0') {
         if (!MoveFileExW(tempPath, fullPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(fullPath);
-            if (!MoveFileW(tempPath, fullPath)) {
-                wchar_t errMsg[MAX_PATH + 64];
-                wsprintf(errMsg, L"Failed to finalize file:\n%s\nTemporary backup preserved at:\n%s", fullPath, tempPath);
+            if (!MoveFileExW(tempPath, fullPath, MOVEFILE_REPLACE_EXISTING)) {
+                wchar_t errMsg[MAX_PATH * 2 + 128];
+                swprintf_s(errMsg, sizeof(errMsg) / sizeof(errMsg[0]), L"Failed to finalize file:\n%s\nTemporary backup preserved at:\n%s", fullPath, tempPath);
                 MessageBoxW(hwnd ? hwnd : s->hwndMain, errMsg, L"Save Error", MB_OK | MB_ICONERROR);
                 return FALSE;
             }
@@ -2646,6 +2760,7 @@ static void SaveSettingsToIni(HWND hwndMain, EditorState* s) {
     wsprintf(buf, L"%d", s->highlightIndentGuides ? 1 : 0); WritePrivateProfileStringW(L"View", L"HighlightGuides", buf, iniPath);
     wsprintf(buf, L"%d", s->showBraceMatch ? 1 : 0);   WritePrivateProfileStringW(L"View", L"ShowBraceMatch", buf, iniPath);
     wsprintf(buf, L"%d", s->showLineNumbers ? 1 : 0);  WritePrivateProfileStringW(L"View", L"ShowLineNumbers", buf, iniPath);
+    wsprintf(buf, L"%d", s->wordWrap ? 1 : 0);         WritePrivateProfileStringW(L"View", L"WordWrap", buf, iniPath);
     wsprintf(buf, L"%d", s->showStatusBar ? 1 : 0);    WritePrivateProfileStringW(L"View", L"ShowStatusBar", buf, iniPath);
     wsprintf(buf, L"%d", s->tabSize);                  WritePrivateProfileStringW(L"Editor", L"TabSize", buf, iniPath);
     wsprintf(buf, L"%d", s->useSpaces ? 1 : 0);        WritePrivateProfileStringW(L"Editor", L"UseSpaces", buf, iniPath);
@@ -2676,6 +2791,7 @@ static void LoadSettingsFromIni(EditorState* s) {
     s->highlightIndentGuides = GetPrivateProfileIntW(L"View", L"HighlightGuides", 1, iniPath);
     s->showBraceMatch = GetPrivateProfileIntW(L"View", L"ShowBraceMatch", 1, iniPath);
     s->showLineNumbers = GetPrivateProfileIntW(L"View", L"ShowLineNumbers", 1, iniPath);
+    s->wordWrap = GetPrivateProfileIntW(L"View", L"WordWrap", 0, iniPath);
     s->showStatusBar = GetPrivateProfileIntW(L"View", L"ShowStatusBar", 0, iniPath);
     s->tabSize = GetPrivateProfileIntW(L"Editor", L"TabSize", 2, iniPath);
     s->useSpaces = GetPrivateProfileIntW(L"Editor", L"UseSpaces", 1, iniPath);
@@ -2832,9 +2948,527 @@ static void FindMatchingBrace(EditorState* s) {
 }
 
 // -------------------------------------------------------------
+// Word Wrap Helpers (Single Source of Truth for Layout)
+// -------------------------------------------------------------
+static void InvalidateWrapCache(EditorState* s) {
+    if (s) s->wrapCacheDirty = TRUE;
+}
+
+static BOOL IsWrapSpace(wchar_t c) {
+    return (c == L' ' || c == L'\t');
+}
+
+static BOOL IsWrapPunct(wchar_t c) {
+    return (c == L',' || c == L';' || c == L':' || c == L')' ||
+            c == L']' || c == L'}' || c == L'/' || c == L'\\' ||
+            c == L'-');
+}
+
+static size_t GetNextWrapBreak(const wchar_t* text, size_t len, size_t start, int wrapCols) {
+    if (wrapCols <= 0 || !text || start >= len) return len;
+    if (len - start <= (size_t)wrapCols) return len;
+
+    size_t hardEnd = start + (size_t)wrapCols;
+
+    size_t firstNonSpace = start;
+    while (firstNonSpace < hardEnd && IsWrapSpace(text[firstNonSpace])) firstNonSpace++;
+    if (firstNonSpace == hardEnd) return hardEnd;
+
+    // 1. Prefer keeping a complete word when whitespace sits right at hardEnd
+    if (IsWrapSpace(text[hardEnd])) return hardEnd;
+
+    // 2. Scan backwards for whitespace after non-whitespace content
+    for (size_t k = hardEnd; k > firstNonSpace + 1; k--) {
+        size_t idx = k - 1;
+        if (IsWrapSpace(text[idx])) return idx + 1;
+    }
+
+    // 3. No whitespace break found: break after natural punctuation
+    for (size_t k = hardEnd; k > firstNonSpace + 1; k--) {
+        size_t idx = k - 1;
+        if (IsWrapPunct(text[idx])) return idx + 1;
+    }
+
+    // 4. Hard break for unbroken tokens (URLs, long identifiers, hex ciphertext)
+    return hardEnd;
+}
+
+static int GetWrapCols(HWND hwnd, const EditorState* s) {
+    if (!s || !s->wordWrap) return 0;
+    HWND h = hwnd ? hwnd : g_hwndEditor;
+    if (!h || !IsWindow(h)) return 0;
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right <= 0) return 0;
+    int charW = (s->charWidth > 0) ? s->charWidth : 8;
+    int availW = rc.right - (s->gutterWidth + TEXT_MARGIN_X + 2);
+    int cols = availW / charW;
+    return (cols >= 1) ? cols : 1;
+}
+
+static BOOL EnsureWrapCache(EditorState* s, int wrapCols) {
+    if (!s || !s->wordWrap || wrapCols <= 0 || s->lineCount <= 0) return FALSE;
+    if (!s->wrapCacheDirty && s->wrapRowOffsets &&
+        s->wrapCacheCols == wrapCols &&
+        s->wrapCacheLineCount == s->lineCount) {
+        return TRUE;
+    }
+
+    int needed = s->lineCount + 1;
+    if (needed > s->wrapCacheCapacity || !s->wrapRowOffsets) {
+        int newCap = needed + (needed / 4) + 64;
+        int* newOffsets = (int*)realloc(s->wrapRowOffsets, (size_t)newCap * sizeof(int));
+        if (!newOffsets) {
+            newCap = needed;
+            newOffsets = (int*)realloc(s->wrapRowOffsets, (size_t)newCap * sizeof(int));
+            if (!newOffsets) return FALSE;
+        }
+        s->wrapRowOffsets = newOffsets;
+        s->wrapCacheCapacity = newCap;
+    }
+
+    int running = 0;
+    for (int r = 0; r < s->lineCount; r++) {
+        s->wrapRowOffsets[r] = running;
+        Line* line = &s->lines[r];
+        if (!line->text || line->length <= (size_t)wrapCols) {
+            running += 1;
+        } else {
+            size_t segStart = 0;
+            int count = 0;
+            while (segStart < line->length) {
+                segStart = GetNextWrapBreak(line->text, line->length, segStart, wrapCols);
+                count++;
+            }
+            running += (count > 0) ? count : 1;
+        }
+    }
+    s->wrapRowOffsets[s->lineCount] = running;
+    s->wrapCacheCols = wrapCols;
+    s->wrapCacheLineCount = s->lineCount;
+    s->wrapCacheDirty = FALSE;
+    return TRUE;
+}
+
+static int GetTotalVisualLines(EditorState* s, int wrapCols) {
+    if (!s || s->lineCount <= 0) return 1;
+    if (!s->wordWrap || wrapCols <= 0 || !EnsureWrapCache(s, wrapCols)) return s->lineCount;
+    return s->wrapRowOffsets[s->lineCount];
+}
+
+static void VisualRowToLogical(EditorState* s, int wrapCols, int visRow, int* outRow, int* outSubRow) {
+    if (!s || s->lineCount <= 0) {
+        if (outRow) *outRow = 0;
+        if (outSubRow) *outSubRow = 0;
+        return;
+    }
+    if (!s->wordWrap || wrapCols <= 0 || !EnsureWrapCache(s, wrapCols)) {
+        int r = visRow;
+        if (r < 0) r = 0;
+        if (r >= s->lineCount) r = s->lineCount - 1;
+        if (outRow) *outRow = r;
+        if (outSubRow) *outSubRow = 0;
+        return;
+    }
+
+    int totalVis = s->wrapRowOffsets[s->lineCount];
+    if (visRow < 0) visRow = 0;
+    if (visRow >= totalVis) visRow = totalVis - 1;
+
+    int lo = 0, hi = s->lineCount - 1;
+    while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if (s->wrapRowOffsets[mid] <= visRow) lo = mid;
+        else hi = mid - 1;
+    }
+    if (outRow) *outRow = lo;
+    if (outSubRow) *outSubRow = visRow - s->wrapRowOffsets[lo];
+}
+
+static void LogicalToVisual(EditorState* s, int wrapCols, TextPos pos, int* outVisRow, int* outVisCol) {
+    if (!s || s->lineCount <= 0) {
+        if (outVisRow) *outVisRow = 0;
+        if (outVisCol) *outVisCol = 0;
+        return;
+    }
+    int r = pos.row;
+    if (r < 0) r = 0;
+    if (r >= s->lineCount) r = s->lineCount - 1;
+
+    if (!s->wordWrap || wrapCols <= 0 || !EnsureWrapCache(s, wrapCols)) {
+        if (outVisRow) *outVisRow = r;
+        if (outVisCol) *outVisCol = (int)(pos.col >= 0 ? pos.col : 0);
+        return;
+    }
+
+    Line* line = &s->lines[r];
+    size_t len = line->length;
+    size_t col = (pos.col < 0) ? 0 : (size_t)pos.col;
+    if (col > len) col = len;
+
+    int baseVis = s->wrapRowOffsets[r];
+    if (!line->text || len == 0 || len <= (size_t)wrapCols) {
+        if (outVisRow) *outVisRow = baseVis;
+        if (outVisCol) *outVisCol = (int)col;
+        return;
+    }
+
+    size_t segStart = 0;
+    int subRow = 0;
+    while (segStart < len) {
+        size_t segEnd = GetNextWrapBreak(line->text, len, segStart, wrapCols);
+        if (col < segEnd || segEnd == len) {
+            if (outVisRow) *outVisRow = baseVis + subRow;
+            if (outVisCol) *outVisCol = (int)(col - segStart);
+            return;
+        }
+        segStart = segEnd;
+        subRow++;
+    }
+    if (outVisRow) *outVisRow = baseVis + (subRow > 0 ? subRow - 1 : 0);
+    if (outVisCol) *outVisCol = 0;
+}
+
+static void GetLineSegment(const EditorState* s, int wrapCols, int row, int subRow, size_t* outStart, size_t* outEnd) {
+    if (!s || row < 0 || row >= s->lineCount) {
+        if (outStart) *outStart = 0;
+        if (outEnd) *outEnd = 0;
+        return;
+    }
+    const Line* line = &s->lines[row];
+    size_t len = line->length;
+    if (!s->wordWrap || wrapCols <= 0 || !line->text || len == 0 || len <= (size_t)wrapCols) {
+        if (outStart) *outStart = 0;
+        if (outEnd) *outEnd = len;
+        return;
+    }
+
+    size_t segStart = 0;
+    int curSub = 0;
+    while (segStart < len) {
+        size_t segEnd = GetNextWrapBreak(line->text, len, segStart, wrapCols);
+        if (curSub == subRow || segEnd == len) {
+            if (outStart) *outStart = segStart;
+            if (outEnd) *outEnd = segEnd;
+            return;
+        }
+        segStart = segEnd;
+        curSub++;
+    }
+    if (outStart) *outStart = len;
+    if (outEnd) *outEnd = len;
+}
+
+static BOOL LogicalToVisualCached(const EditorState* s, TextPos pos, int* outVisRow, int* outVisCol) {
+    if (!s || !s->wordWrap || s->lineCount <= 0) return FALSE;
+    if (s->wrapCacheDirty || !s->wrapRowOffsets ||
+        s->wrapCacheCols <= 0 || s->wrapCacheLineCount != s->lineCount) {
+        return FALSE;
+    }
+
+    int wrapCols = s->wrapCacheCols;
+    int r = pos.row;
+    if (r < 0) r = 0;
+    if (r >= s->lineCount) r = s->lineCount - 1;
+
+    const Line* line = &s->lines[r];
+    size_t len = line->length;
+    size_t col = (pos.col < 0) ? 0 : (size_t)pos.col;
+    if (col > len) col = len;
+
+    int baseVis = s->wrapRowOffsets[r];
+    if (!line->text || len == 0 || len <= (size_t)wrapCols) {
+        if (outVisRow) *outVisRow = baseVis;
+        if (outVisCol) *outVisCol = (int)col;
+        return TRUE;
+    }
+
+    size_t segStart = 0;
+    int subRow = 0;
+    while (segStart < len) {
+        size_t segEnd = GetNextWrapBreak(line->text, len, segStart, wrapCols);
+        if (col < segEnd || segEnd == len) {
+            if (outVisRow) *outVisRow = baseVis + subRow;
+            if (outVisCol) *outVisCol = (int)(col - segStart);
+            return TRUE;
+        }
+        segStart = segEnd;
+        subRow++;
+    }
+    if (outVisRow) *outVisRow = baseVis + (subRow > 0 ? subRow - 1 : 0);
+    if (outVisCol) *outVisCol = 0;
+    return TRUE;
+}
+
+static void CaptureWrapAnchor(const EditorState* s, int oldCharH, BOOL* outHasCaretAnchor, int* outCaretScreenY, int* outTopLogRow, int* outTopSubRow) {
+    if (outHasCaretAnchor) *outHasCaretAnchor = FALSE;
+    if (outCaretScreenY) *outCaretScreenY = 0;
+    if (outTopLogRow) *outTopLogRow = 0;
+    if (outTopSubRow) *outTopSubRow = 0;
+    if (!s || !s->wordWrap || s->lineCount <= 0) return;
+
+    int charH = (oldCharH > 0) ? oldCharH : 18;
+    TextPos anchorPos = s->isDraggingText ? s->dragDropPos : s->caret;
+    int oldCaretVisRow = 0;
+    if (LogicalToVisualCached(s, anchorPos, &oldCaretVisRow, NULL)) {
+        if (outHasCaretAnchor) *outHasCaretAnchor = TRUE;
+        if (outCaretScreenY) *outCaretScreenY = (oldCaretVisRow * charH) - s->scrollY;
+
+        int curVisRow = (s->scrollY > 0) ? (s->scrollY / charH) : 0;
+        int totalOldVis = s->wrapRowOffsets[s->lineCount];
+        if (totalOldVis > 0 && curVisRow >= totalOldVis) curVisRow = totalOldVis - 1;
+        if (curVisRow < 0) curVisRow = 0;
+
+        int lo = 0, hi = s->lineCount - 1;
+        while (lo < hi) {
+            int mid = lo + (hi - lo + 1) / 2;
+            if (s->wrapRowOffsets[mid] <= curVisRow) lo = mid;
+            else hi = mid - 1;
+        }
+        if (outTopLogRow) *outTopLogRow = lo;
+        if (outTopSubRow) *outTopSubRow = curVisRow - s->wrapRowOffsets[lo];
+    }
+}
+
+static void AnchorScrollOnWrapChange(HWND hwnd, EditorState* s, int newWrapCols, BOOL hadOldCaretAnchor, int oldCaretScreenY, int oldCharH, int oldVisLines, int fallbackTopLogRow, int fallbackTopSubRow) {
+    if (!hwnd || !s || !s->wordWrap || newWrapCols <= 0 || s->lineCount <= 0) return;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+
+    if (!EnsureWrapCache(s, newWrapCols)) return;
+
+    int charH = (s->charHeight > 0) ? s->charHeight : 18;
+    int prevCharH = (oldCharH > 0) ? oldCharH : charH;
+    int prevVisLines = (oldVisLines > 0) ? oldVisLines : 1;
+    int newVisLines = (rc.bottom > 0 && charH > 0) ? (rc.bottom / charH) : 1;
+    if (newVisLines < 1) newVisLines = 1;
+
+    int totalVisLines = s->wrapRowOffsets[s->lineCount];
+    int maxScrollY = (totalVisLines - newVisLines) * charH;
+    if (maxScrollY < 0) maxScrollY = 0;
+
+    TextPos anchorPos = s->isDraggingText ? s->dragDropPos : s->caret;
+    int newCaretVisRow = 0, newCaretVisCol = 0;
+    LogicalToVisual(s, newWrapCols, anchorPos, &newCaretVisRow, &newCaretVisCol);
+
+    BOOL wasCaretVisible = hadOldCaretAnchor &&
+                           (oldCaretScreenY >= 0) &&
+                           (oldCaretScreenY < (prevVisLines + 1) * prevCharH);
+
+    int newScrollY = s->scrollY;
+    if (wasCaretVisible) {
+        int targetScreenRow = (oldCaretScreenY + (prevCharH / 2)) / prevCharH;
+        if (targetScreenRow < 0) targetScreenRow = 0;
+        int maxVisRowIdx = (newVisLines > 1) ? (newVisLines - 1) : 0;
+        if (targetScreenRow > maxVisRowIdx) targetScreenRow = maxVisRowIdx;
+        newScrollY = (newCaretVisRow - targetScreenRow) * charH;
+    } else if (!hadOldCaretAnchor) {
+        int caretTop = newCaretVisRow * charH;
+        if (caretTop < newScrollY) {
+            newScrollY = caretTop;
+        } else if (caretTop + charH > newScrollY + newVisLines * charH) {
+            newScrollY = (newCaretVisRow - (newVisLines - 1)) * charH;
+        }
+    } else {
+        int topRow = fallbackTopLogRow;
+        if (topRow < 0) topRow = 0;
+        if (topRow >= s->lineCount) topRow = s->lineCount - 1;
+        int lineStartVis = s->wrapRowOffsets[topRow];
+        int lineEndVis = s->wrapRowOffsets[topRow + 1];
+        int subRow = fallbackTopSubRow;
+        int maxSubRow = (lineEndVis > lineStartVis) ? (lineEndVis - lineStartVis - 1) : 0;
+        if (subRow < 0) subRow = 0;
+        if (subRow > maxSubRow) subRow = maxSubRow;
+        newScrollY = (lineStartVis + subRow) * charH;
+    }
+
+    if (newScrollY < 0) newScrollY = 0;
+    if (newScrollY > maxScrollY) newScrollY = maxScrollY;
+    s->scrollY = newScrollY;
+    s->scrollX = 0;
+}
+
+static int CaptureTopLogicalRow(EditorState* s) {
+    if (!s || !s->wordWrap || s->lineCount <= 0) return 0;
+    int charH = (s->charHeight > 0) ? s->charHeight : 18;
+    int curVisRow = (s->scrollY > 0) ? (s->scrollY / charH) : 0;
+    if (!s->wrapCacheDirty && s->wrapRowOffsets && s->wrapCacheLineCount == s->lineCount && s->wrapCacheCols > 0) {
+        int totalVis = s->wrapRowOffsets[s->lineCount];
+        if (totalVis > 0 && curVisRow >= totalVis) curVisRow = totalVis - 1;
+        if (curVisRow < 0) curVisRow = 0;
+        int lo = 0, hi = s->lineCount - 1;
+        while (lo < hi) {
+            int mid = lo + (hi - lo + 1) / 2;
+            if (s->wrapRowOffsets[mid] <= curVisRow) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo;
+    }
+    return 0;
+}
+
+static void ToggleWordWrap(HWND hwnd, EditorState* s) {
+    if (!hwnd || !s) return;
+    int charH = (s->charHeight > 0) ? s->charHeight : 18;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int oldVisLines = (rc.bottom > 0 && charH > 0) ? (rc.bottom / charH) : ((s->visibleLines > 0) ? s->visibleLines : 1);
+    if (oldVisLines < 1) oldVisLines = 1;
+
+    TextPos anchorPos = s->isDraggingText ? s->dragDropPos : s->caret;
+    BOOL hadOldCaretAnchor = FALSE;
+    int oldCaretScreenY = 0;
+    int topLogRow = 0;
+    int topSubRow = 0;
+
+    if (s->wordWrap) {
+        CaptureWrapAnchor(s, charH, &hadOldCaretAnchor, &oldCaretScreenY, &topLogRow, &topSubRow);
+        if (!hadOldCaretAnchor) {
+            topLogRow = CaptureTopLogicalRow(s);
+        }
+    } else {
+        hadOldCaretAnchor = TRUE;
+        oldCaretScreenY = (anchorPos.row * charH) - s->scrollY;
+        topLogRow = (charH > 0) ? (s->scrollY / charH) : 0;
+        if (topLogRow < 0) topLogRow = 0;
+        if (topLogRow >= s->lineCount) topLogRow = s->lineCount - 1;
+    }
+
+    s->wordWrap = !s->wordWrap;
+    s->hasPreferredVisCol = FALSE;
+    s->scrollX = 0;
+    InvalidateWrapCache(s);
+
+    if (s->hwndMain && GetMenu(s->hwndMain)) {
+        CheckMenuItem(GetMenu(s->hwndMain), IDM_VIEW_WORDWRAP, s->wordWrap ? MF_CHECKED : MF_UNCHECKED);
+    }
+    SaveSettingsToIni(s->hwndMain, s);
+
+    if (s->wordWrap) {
+        int newWrapCols = GetWrapCols(hwnd, s);
+        if (newWrapCols > 0) {
+            AnchorScrollOnWrapChange(hwnd, s, newWrapCols, hadOldCaretAnchor,
+                                     oldCaretScreenY, charH, oldVisLines,
+                                     topLogRow, topSubRow);
+        }
+    } else {
+        ShowScrollBar(hwnd, SB_HORZ, TRUE);
+        SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+        RECT rcAfter;
+        GetClientRect(hwnd, &rcAfter);
+        int newVisLines = (rcAfter.bottom > 0 && charH > 0) ? (rcAfter.bottom / charH) : oldVisLines;
+        if (newVisLines < 1) newVisLines = 1;
+
+        int maxScrollY = (s->lineCount - newVisLines) * charH;
+        if (maxScrollY < 0) maxScrollY = 0;
+        BOOL wasCaretVisible = hadOldCaretAnchor &&
+                               (oldCaretScreenY >= 0) &&
+                               (oldCaretScreenY < (oldVisLines + 1) * charH);
+        int newScrollY = topLogRow * charH;
+        if (wasCaretVisible) {
+            int targetScreenRow = (oldCaretScreenY + (charH / 2)) / charH;
+            if (targetScreenRow < 0) targetScreenRow = 0;
+            int maxVisRowIdx = (newVisLines > 1) ? (newVisLines - 1) : 0;
+            if (targetScreenRow > maxVisRowIdx) targetScreenRow = maxVisRowIdx;
+            newScrollY = (anchorPos.row - targetScreenRow) * charH;
+        }
+        if (newScrollY > maxScrollY) newScrollY = maxScrollY;
+        if (newScrollY < 0) newScrollY = 0;
+        s->scrollY = newScrollY;
+
+        int charW = (s->charWidth > 0) ? s->charWidth : 8;
+        int clientW = rcAfter.right - (s->gutterWidth + TEXT_MARGIN_X);
+        if (clientW > 0 && charW > 0) {
+            int64_t visCols = clientW / charW;
+            if (visCols > 0 && anchorPos.col >= visCols) {
+                int64_t maxScrollX = (int64_t)s->maxCols - visCols + 5;
+                if (maxScrollX < 0) maxScrollX = 0;
+                int64_t newScrollX = anchorPos.col - visCols + 3;
+                if (newScrollX > maxScrollX) newScrollX = maxScrollX;
+                if (newScrollX < 0) newScrollX = 0;
+                s->scrollX = newScrollX;
+            }
+        }
+    }
+
+    UpdateScrollbars(hwnd, s);
+    UpdateCaret(hwnd, s);
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+static void ToggleLineNumbers(HWND hwnd, EditorState* s) {
+    if (!hwnd || !s) return;
+    int oldCharH = (s->charHeight > 0) ? s->charHeight : 18;
+    int oldVisLines = (s->visibleLines > 0) ? s->visibleLines : 1;
+    BOOL hadOldCaretAnchor = FALSE;
+    int oldCaretScreenY = 0;
+    int topLogRow = 0;
+    int topSubRow = 0;
+    if (s->wordWrap) {
+        CaptureWrapAnchor(s, oldCharH, &hadOldCaretAnchor, &oldCaretScreenY, &topLogRow, &topSubRow);
+    }
+
+    s->showLineNumbers = !s->showLineNumbers;
+    if (s->hwndMain && GetMenu(s->hwndMain)) {
+        CheckMenuItem(GetMenu(s->hwndMain), IDM_VIEW_LINENUMBERS, s->showLineNumbers ? MF_CHECKED : MF_UNCHECKED);
+    }
+    SaveSettingsToIni(s->hwndMain, s);
+    RecalculateGutter(s);
+
+    if (s->wordWrap) {
+        int newWrapCols = GetWrapCols(hwnd, s);
+        if (newWrapCols > 0) {
+            AnchorScrollOnWrapChange(hwnd, s, newWrapCols, hadOldCaretAnchor,
+                                     oldCaretScreenY, oldCharH, oldVisLines,
+                                     topLogRow, topSubRow);
+        }
+    }
+
+    UpdateScrollbars(hwnd, s);
+    UpdateCaret(hwnd, s);
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+// -------------------------------------------------------------
 // Screen & Caret Coordinate System (Immune to Integer Overflow)
 // -------------------------------------------------------------
 static TextPos ScreenToTextPos(EditorState* s, int x, int y) {
+    if (s->wordWrap) {
+        int wrapCols = GetWrapCols(g_hwndEditor, s);
+        if (wrapCols > 0) {
+            int charH = (s->charHeight > 0) ? s->charHeight : 18;
+            int charW = (s->charWidth > 0) ? s->charWidth : 8;
+            int visRow = (y + s->scrollY) / charH;
+            if (visRow < 0) visRow = 0;
+
+            int row = 0, subRow = 0;
+            VisualRowToLogical(s, wrapCols, visRow, &row, &subRow);
+            size_t segStart = 0, segEnd = 0;
+            GetLineSegment(s, wrapCols, row, subRow, &segStart, &segEnd);
+
+            int xOffset = s->gutterWidth + TEXT_MARGIN_X;
+            int relativeX = x - xOffset + (charW / 2);
+            if (relativeX < 0) relativeX = 0;
+            size_t relCol = (size_t)(relativeX / charW);
+            size_t segLen = segEnd - segStart;
+
+            TextPos pos;
+            pos.row = row;
+            if (segEnd < s->lines[row].length) {
+                if (segLen == 0) pos.col = (int64_t)segStart;
+                else if (relCol >= segLen) pos.col = (int64_t)(segEnd - 1);
+                else pos.col = (int64_t)(segStart + relCol);
+            } else {
+                if (relCol > segLen) relCol = segLen;
+                pos.col = (int64_t)(segStart + relCol);
+            }
+            return pos;
+        }
+    }
+
     TextPos pos;
     pos.row = (y + s->scrollY) / s->charHeight;
     if (pos.row < 0) pos.row = 0;
@@ -2879,9 +3513,23 @@ static void UpdateStatusBar(EditorState* s) {
 static void UpdateCaret(HWND hwnd, EditorState* s) {
     if (GetFocus() == hwnd) {
         TextPos targetPos = s->isDraggingText ? s->dragDropPos : s->caret;
-        int64_t relCol = targetPos.col - s->scrollX;
-        int x = (int)(relCol * s->charWidth) + s->gutterWidth + TEXT_MARGIN_X;
-        int y = (targetPos.row * s->charHeight) - s->scrollY;
+        int x, y;
+        if (s->wordWrap) {
+            int wrapCols = GetWrapCols(hwnd, s);
+            int visRow = 0, visCol = 0;
+            if (wrapCols > 0) {
+                LogicalToVisual(s, wrapCols, targetPos, &visRow, &visCol);
+            } else {
+                visRow = targetPos.row;
+                visCol = (int)targetPos.col;
+            }
+            x = (visCol * s->charWidth) + s->gutterWidth + TEXT_MARGIN_X;
+            y = (visRow * s->charHeight) - s->scrollY;
+        } else {
+            int64_t relCol = targetPos.col - s->scrollX;
+            x = (int)(relCol * s->charWidth) + s->gutterWidth + TEXT_MARGIN_X;
+            y = (targetPos.row * s->charHeight) - s->scrollY;
+        }
 
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -2914,7 +3562,17 @@ static void UpdateScrollbars(HWND hwnd, EditorState* s) {
     siVert.cbSize = sizeof(siVert);
     siVert.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL;
 
-    int totalLines = s->lineCount;
+    int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+    int totalLines = (s->wordWrap && wrapCols > 0) ? GetTotalVisualLines(s, wrapCols) : s->lineCount;
+    if (s->wordWrap) {
+        s->scrollX = 0;
+        if (wrapCols > 0 && clientH > 0) {
+            int maxScrollY = (totalLines - s->visibleLines) * charH;
+            if (maxScrollY < 0) maxScrollY = 0;
+            if (s->scrollY > maxScrollY) s->scrollY = maxScrollY;
+            if (s->scrollY < 0) s->scrollY = 0;
+        }
+    }
     int curLinePos = (charH > 0) ? (s->scrollY / charH) : 0;
 
     if (totalLines <= MAX_SCROLL_UNITS) {
@@ -2923,15 +3581,49 @@ static void UpdateScrollbars(HWND hwnd, EditorState* s) {
         siVert.nPage = (UINT)s->visibleLines;
         siVert.nPos = curLinePos;
     } else {
+        int maxLinePos = totalLines - s->visibleLines;
+        if (maxLinePos < 0) maxLinePos = 0;
+        int pageUnits = (int)((double)s->visibleLines * (double)MAX_SCROLL_UNITS / (double)totalLines);
+        if (pageUnits < 300) pageUnits = 300;
+        if (pageUnits > MAX_SCROLL_UNITS / 2) pageUnits = MAX_SCROLL_UNITS / 2;
         siVert.nMin = 0;
         siVert.nMax = MAX_SCROLL_UNITS;
-        int pageUnits = (int)((double)s->visibleLines * (double)MAX_SCROLL_UNITS / (double)totalLines);
-        siVert.nPage = (pageUnits > 0) ? (UINT)pageUnits : 1;
-        siVert.nPos = (int)((double)curLinePos * (double)MAX_SCROLL_UNITS / (double)totalLines);
+        siVert.nPage = (UINT)pageUnits;
+        double trackRange = (double)(MAX_SCROLL_UNITS - pageUnits + 1);
+        if (trackRange <= 0.0) trackRange = 1.0;
+        if (maxLinePos > 0) {
+            siVert.nPos = (int)((double)curLinePos * trackRange / (double)maxLinePos);
+        } else {
+            siVert.nPos = 0;
+        }
     }
     SetScrollInfo(hwnd, SB_VERT, &siVert, TRUE);
 
     // 2. Horizontal Scrollbar (64-bit Virtualized)
+    if (s->wordWrap) {
+        BOOL horzWasVisible = (GetWindowLong(hwnd, GWL_STYLE) & WS_HSCROLL) != 0;
+        if (horzWasVisible) {
+            SCROLLINFO siHorz;
+            ZeroMemory(&siHorz, sizeof(siHorz));
+            siHorz.cbSize = sizeof(siHorz);
+            siHorz.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+            siHorz.nMin = 0;
+            siHorz.nMax = 0;
+            siHorz.nPage = 1;
+            siHorz.nPos = 0;
+            SetScrollInfo(hwnd, SB_HORZ, &siHorz, TRUE);
+            ShowScrollBar(hwnd, SB_HORZ, FALSE);
+            SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        return;
+    }
+
+    BOOL horzWasHidden = !(GetWindowLong(hwnd, GWL_STYLE) & WS_HSCROLL);
+    if (horzWasHidden) {
+        ShowScrollBar(hwnd, SB_HORZ, TRUE);
+    }
+
     SCROLLINFO siHorz;
     ZeroMemory(&siHorz, sizeof(siHorz));
     siHorz.cbSize = sizeof(siHorz);
@@ -2969,6 +3661,10 @@ static void UpdateScrollbars(HWND hwnd, EditorState* s) {
         }
     }
     SetScrollInfo(hwnd, SB_HORZ, &siHorz, TRUE);
+    if (horzWasHidden) {
+        SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
 }
 
 static void EnsureCaretVisible(HWND hwnd, EditorState* s) {
@@ -2977,12 +3673,22 @@ static void EnsureCaretVisible(HWND hwnd, EditorState* s) {
     int clientW = rc.right - (s->gutterWidth + TEXT_MARGIN_X);
     int clientH = rc.bottom;
 
-    int64_t targetCol = s->isDraggingText ? s->dragDropPos.col : s->caret.col;
-    int targetRow = s->isDraggingText ? s->dragDropPos.row : s->caret.row;
+    TextPos targetPos = s->isDraggingText ? s->dragDropPos : s->caret;
+    int64_t targetCol = targetPos.col;
+    int targetRow = targetPos.row;
+    int totalLines = s->lineCount;
     int charW = (s->charWidth > 0) ? s->charWidth : 8;
     int charH = (s->charHeight > 0) ? s->charHeight : 18;
 
-    if (clientW > 0 && charW > 0) {
+    if (s->wordWrap) {
+        s->scrollX = 0;
+        int wrapCols = GetWrapCols(hwnd, s);
+        if (wrapCols > 0) {
+            int tmpCol = 0;
+            LogicalToVisual(s, wrapCols, targetPos, &targetRow, &tmpCol);
+            totalLines = GetTotalVisualLines(s, wrapCols);
+        }
+    } else if (clientW > 0 && charW > 0) {
         int64_t visCols = clientW / charW;
         if (targetCol < s->scrollX) {
             s->scrollX = targetCol;
@@ -3004,10 +3710,13 @@ static void EnsureCaretVisible(HWND hwnd, EditorState* s) {
         if (caretY < s->scrollY) {
             s->scrollY = caretY;
         } else if (caretY + charH + bottomMargin > s->scrollY + clientH) {
-            s->scrollY = caretY + charH + bottomMargin - clientH;
+            int rawScrollY = caretY + charH + bottomMargin - clientH;
+            int alignedScrollY = ((rawScrollY + charH - 1) / charH) * charH;
+            if (alignedScrollY > caretY) alignedScrollY = caretY;
+            s->scrollY = alignedScrollY;
         }
 
-        int maxScrollY = (s->lineCount - visibleLines) * charH;
+        int maxScrollY = (totalLines - visibleLines) * charH;
         if (maxScrollY < 0) maxScrollY = 0;
         if (s->scrollY < 0) s->scrollY = 0;
         if (s->scrollY > maxScrollY) s->scrollY = maxScrollY;
@@ -3031,6 +3740,17 @@ static void EnsureCaretVisibleEx(HWND hwnd, EditorState* s, float marginRatio) {
     int curTopLine = s->scrollY / s->charHeight;
     int curBottomLine = curTopLine + visibleLines - 1;
     int targetRow = s->caret.row;
+    int totalLines = s->lineCount;
+
+    if (s->wordWrap) {
+        s->scrollX = 0;
+        int wrapCols = GetWrapCols(hwnd, s);
+        if (wrapCols > 0) {
+            int tmpCol = 0;
+            LogicalToVisual(s, wrapCols, s->caret, &targetRow, &tmpCol);
+            totalLines = GetTotalVisualLines(s, wrapCols);
+        }
+    }
 
     if (targetRow < curTopLine + marginLines) {
         s->scrollY = (targetRow - marginLines) * s->charHeight;
@@ -3038,13 +3758,13 @@ static void EnsureCaretVisibleEx(HWND hwnd, EditorState* s, float marginRatio) {
         s->scrollY = (targetRow - visibleLines + 1 + marginLines) * s->charHeight;
     }
 
-    int maxScroll = (s->lineCount - visibleLines) * s->charHeight;
+    int maxScroll = (totalLines - visibleLines) * s->charHeight;
     if (maxScroll < 0) maxScroll = 0;
     if (s->scrollY < 0) s->scrollY = 0;
     if (s->scrollY > maxScroll) s->scrollY = maxScroll;
 
     int charW = (s->charWidth > 0) ? s->charWidth : 8;
-    if (clientW > 0 && charW > 0) {
+    if (!s->wordWrap && clientW > 0 && charW > 0) {
         int64_t visCols = clientW / charW;
         if (s->caret.col < s->scrollX) {
             s->scrollX = s->caret.col;
@@ -3365,11 +4085,15 @@ static void PaintIndentGuides(HDC hdc, EditorState* s, int lineIdx, int y, const
 // -------------------------------------------------------------
 // Viewport-Clamped Line Rendering (Immune to Integer Overflow)
 // -------------------------------------------------------------
-static void PaintSyntaxLine(HDC hdc, EditorState* s, int lineIdx, int y, RECT* clientRc, const Theme* theme, int activeBlockIdx){
+static void PaintSyntaxLine(HDC hdc, EditorState* s, int lineIdx, int y, RECT* clientRc, const Theme* theme, int activeBlockIdx) {
+    PaintSyntaxLineRange(hdc, s, lineIdx, y, clientRc, theme, activeBlockIdx, 0, 0, TRUE, FALSE);
+}
+
+static void PaintSyntaxLineRange(HDC hdc, EditorState* s, int lineIdx, int y, RECT* clientRc, const Theme* theme, int activeBlockIdx, size_t segStart, size_t segEnd, BOOL drawIndentGuides, BOOL useWrap){
   Line* line = &s->lines[lineIdx];
     size_t len = line->length;
     if (len == 0 || !line->text) {
-        PaintIndentGuides(hdc, s, lineIdx, y, theme, activeBlockIdx);
+        if (drawIndentGuides) PaintIndentGuides(hdc, s, lineIdx, y, theme, activeBlockIdx);
         return;
     }
 
@@ -3379,11 +4103,19 @@ static void PaintSyntaxLine(HDC hdc, EditorState* s, int lineIdx, int y, RECT* c
     if (clientW <= 0) clientW = 800;
     int visCols = (clientW / charW) + 4;
 
-    size_t firstVisCol = (s->scrollX > 0) ? (size_t)s->scrollX : 0;
-    if (firstVisCol > len) firstVisCol = len;
+    size_t originCol, firstVisCol, lastVisCol;
+    if (useWrap) {
+        originCol = segStart;
+        firstVisCol = (segStart <= len) ? segStart : len;
+        lastVisCol = (segEnd <= len) ? segEnd : len;
+    } else {
+        originCol = (s->scrollX > 0) ? (size_t)s->scrollX : 0;
+        firstVisCol = originCol;
+        if (firstVisCol > len) firstVisCol = len;
 
-    size_t lastVisCol = firstVisCol + (size_t)visCols;
-    if (lastVisCol > len) lastVisCol = len;
+        lastVisCol = firstVisCol + (size_t)visCols;
+        if (lastVisCol > len) lastVisCol = len;
+    }
 
     TextPos selStart = {0, 0};
     TextPos selEnd = {0, 0};
@@ -3400,7 +4132,7 @@ static void PaintSyntaxLine(HDC hdc, EditorState* s, int lineIdx, int y, RECT* c
     BOOL inBlockComment = line->inComment;
     
     // Optimization: For huge lines, only tokenize around the visible viewport window
-    size_t startScan = (firstVisCol > 256) ? (firstVisCol - 256) : 0;
+    size_t startScan = (useWrap && len <= 16384) ? 0 : ((firstVisCol > 256) ? (firstVisCol - 256) : 0);
     size_t limitEnd = (lastVisCol + 256 < len) ? (lastVisCol + 256) : len;
     size_t i = startScan;
 
@@ -3458,7 +4190,7 @@ static void PaintSyntaxLine(HDC hdc, EditorState* s, int lineIdx, int y, RECT* c
         size_t drawEnd = (i < lastVisCol) ? i : lastVisCol;
 
         for (size_t chIdx = drawStart; chIdx < drawEnd; chIdx++) {
-            int charX = ((int)(chIdx - s->scrollX) * charW) + xOffset;
+            int charX = ((int)(chIdx - originCol) * charW) + xOffset;
             if (charX + charW < s->gutterWidth || charX > clientRc->right) continue;
 
             BOOL isCharSelected = FALSE;
@@ -3494,7 +4226,7 @@ static void PaintSyntaxLine(HDC hdc, EditorState* s, int lineIdx, int y, RECT* c
         }
     }
 
-    PaintIndentGuides(hdc, s, lineIdx, y, theme, activeBlockIdx);
+    if (drawIndentGuides) PaintIndentGuides(hdc, s, lineIdx, y, theme, activeBlockIdx);
 }
 
 static void ShowContextMenu(HWND hwnd, EditorState* s, int screenX, int screenY) {
@@ -3722,19 +4454,27 @@ LRESULT CALLBACK ReplaceDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (HasSelection(s)) {
                 TextPos p1, p2;
                 GetSelectionRange(s, &p1, &p2);
-                size_t selLen = (size_t)(p2.col - p1.col);
-                if (p1.row == p2.row) {
-                    BOOL match = g_search.matchCase ? (wcsncmp(&s->lines[p1.row].text[p1.col], g_search.findText, selLen) == 0) :
-                                                      (_wcsnicmp(&s->lines[p1.row].text[p1.col], g_search.findText, selLen) == 0);
+                size_t findLen = wcslen(g_search.findText);
+                size_t replLen = wcslen(g_search.replaceText);
+                if (findLen > 0 && p1.row == p2.row) {
+                    size_t selLen = (size_t)(p2.col - p1.col);
+                    BOOL match = (selLen == findLen) &&
+                                 TextRangeEqual(&s->lines[p1.row].text[p1.col], g_search.findText, findLen, g_search.matchCase);
                     if (match) {
                         PushUndo(s);
                         Line_DeleteChars(&s->lines[p1.row], (size_t)p1.col, selLen);
-                        for (size_t k = 0; k < wcslen(g_search.replaceText); k++) Line_InsertChar(&s->lines[p1.row], (size_t)p1.col + k, g_search.replaceText[k]);
-                        s->caret.col = p1.col + (int64_t)wcslen(g_search.replaceText);
+                        for (size_t k = 0; k < replLen; k++) Line_InsertChar(&s->lines[p1.row], (size_t)p1.col + k, g_search.replaceText[k]);
+                        s->caret.col = p1.col + (int64_t)replLen;
                         s->preferredCol = s->caret.col;
+                        s->hasPreferredVisCol = FALSE;
                         ClearSelection(s);
-                        FindMatchingBrace(s);
                         SetModified(s, TRUE);
+                        UpdateCodeBlocks(s);
+                        RecalculateMaxCols(s);
+                        FindMatchingBrace(s);
+                        UpdateScrollbars(g_hwndEditor, s);
+                        UpdateCaret(g_hwndEditor, s);
+                        InvalidateRect(g_hwndEditor, NULL, FALSE);
                     }
                 }
             }
@@ -3745,13 +4485,13 @@ LRESULT CALLBACK ReplaceDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int count = 0;
             size_t findLen = wcslen(g_search.findText), replLen = wcslen(g_search.replaceText);
             if (findLen > 0) {
-                PushUndo(s);
                 for (int r = 0; r < s->lineCount; r++) {
                     size_t c = 0;
                     while (c + findLen <= s->lines[r].length) {
                         int found = FindStringInLine(s->lines[r].text, s->lines[r].length, g_search.findText, findLen, c, g_search.matchCase, g_search.matchWholeWord, TRUE);
                         if (found == -1) break;
 
+                        if (count == 0) PushUndo(s);
                         Line_DeleteChars(&s->lines[r], (size_t)found, findLen);
                         for (size_t k = 0; k < replLen; k++) Line_InsertChar(&s->lines[r], (size_t)found + k, g_search.replaceText[k]);
                         c = (size_t)found + replLen;
@@ -3759,10 +4499,20 @@ LRESULT CALLBACK ReplaceDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                 }
                 if (count > 0) {
+                    if (s->caret.row >= s->lineCount) s->caret.row = s->lineCount - 1;
+                    if (s->caret.row < 0) s->caret.row = 0;
+                    if ((size_t)s->caret.col > s->lines[s->caret.row].length) s->caret.col = (int64_t)s->lines[s->caret.row].length;
+                    if (s->selAnchor.row >= s->lineCount) s->selAnchor.row = s->lineCount - 1;
+                    if (s->selAnchor.row < 0) s->selAnchor.row = 0;
+                    if ((size_t)s->selAnchor.col > s->lines[s->selAnchor.row].length) s->selAnchor.col = (int64_t)s->lines[s->selAnchor.row].length;
+                    s->preferredCol = s->caret.col;
+                    s->hasPreferredVisCol = FALSE;
                     SetModified(s, TRUE);
                     UpdateCodeBlocks(s);
                     RecalculateMaxCols(s);
                     FindMatchingBrace(s);
+                    UpdateScrollbars(g_hwndEditor, s);
+                    UpdateCaret(g_hwndEditor, s);
                     InvalidateRect(g_hwndEditor, NULL, FALSE);
                 }
             }
@@ -3776,7 +4526,7 @@ LRESULT CALLBACK ReplaceDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 GetSelectionRange(s, &p1, &p2);
                 size_t findLen = wcslen(g_search.findText), replLen = wcslen(g_search.replaceText);
                 if (findLen > 0) {
-                    PushUndo(s);
+                    size_t finalEndCol = (size_t)p2.col;
                     for (int r = p1.row; r <= p2.row; r++) {
                         size_t c1 = (r == p1.row) ? (size_t)p1.col : 0;
                         size_t c2 = (r == p2.row) ? (size_t)p2.col : s->lines[r].length;
@@ -3785,6 +4535,7 @@ LRESULT CALLBACK ReplaceDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             int found = FindStringInLine(s->lines[r].text, c2, g_search.findText, findLen, c1, g_search.matchCase, g_search.matchWholeWord, TRUE);
                             if (found == -1 || (size_t)found + findLen > c2) break;
 
+                            if (count == 0) PushUndo(s);
                             Line_DeleteChars(&s->lines[r], (size_t)found, findLen);
                             for (size_t k = 0; k < replLen; k++) Line_InsertChar(&s->lines[r], (size_t)found + k, g_search.replaceText[k]);
                             c1 = (size_t)found + replLen;
@@ -3796,12 +4547,23 @@ LRESULT CALLBACK ReplaceDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             }
                             count++;
                         }
+                        if (r == p2.row) finalEndCol = c2;
                     }
                     if (count > 0) {
+                        BOOL anchorBefore = (PosCompare(s->selAnchor, s->caret) <= 0);
+                        p2.col = (int64_t)finalEndCol;
+                        if (p1.row >= 0 && p1.row < s->lineCount && (size_t)p1.col > s->lines[p1.row].length) p1.col = (int64_t)s->lines[p1.row].length;
+                        if (p2.row >= 0 && p2.row < s->lineCount && (size_t)p2.col > s->lines[p2.row].length) p2.col = (int64_t)s->lines[p2.row].length;
+                        if (anchorBefore) { s->selAnchor = p1; s->caret = p2; }
+                        else { s->caret = p1; s->selAnchor = p2; }
+                        s->preferredCol = s->caret.col;
+                        s->hasPreferredVisCol = FALSE;
                         SetModified(s, TRUE);
                         UpdateCodeBlocks(s);
                         RecalculateMaxCols(s);
                         FindMatchingBrace(s);
+                        UpdateScrollbars(g_hwndEditor, s);
+                        UpdateCaret(g_hwndEditor, s);
                         InvalidateRect(g_hwndEditor, NULL, FALSE);
                     }
                 }
@@ -3896,16 +4658,27 @@ LRESULT CALLBACK GotoDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 s->caret.row = targetRow;
                 s->caret.col = 0;
                 s->preferredCol = 0;
+                s->hasPreferredVisCol = FALSE;
                 ClearSelection(s);
 
                 RECT rc;
                 GetClientRect(g_hwndEditor, &rc);
                 int visibleLines = (rc.bottom > 0 && s->charHeight > 0) ? (rc.bottom / s->charHeight) : 1;
-                int centerRow = targetRow - (visibleLines / 2);
+                int targetVisRow = targetRow;
+                int totalLines = s->lineCount;
+                if (s->wordWrap) {
+                    int wrapCols = GetWrapCols(g_hwndEditor, s);
+                    if (wrapCols > 0) {
+                        int tmpCol = 0;
+                        LogicalToVisual(s, wrapCols, s->caret, &targetVisRow, &tmpCol);
+                        totalLines = GetTotalVisualLines(s, wrapCols);
+                    }
+                }
+                int centerRow = targetVisRow - (visibleLines / 2);
                 if (centerRow < 0) centerRow = 0;
 
                 s->scrollY = centerRow * s->charHeight;
-                int maxScroll = (s->lineCount - visibleLines) * s->charHeight;
+                int maxScroll = (totalLines - visibleLines) * s->charHeight;
                 if (maxScroll < 0) maxScroll = 0;
                 if (s->scrollY > maxScroll) s->scrollY = maxScroll;
                 s->scrollX = 0;
@@ -4134,27 +4907,38 @@ static void SearchFileContent(const wchar_t* filePath, const wchar_t* findText, 
     free(wBuf);
 }
 
-static void GrepSearchDirectory(const wchar_t* dirPath, const wchar_t* patterns, const wchar_t* findText, BOOL matchCase, BOOL wholeWord) {
-    wchar_t searchSpec[MAX_PATH];
-    swprintf_s(searchSpec, MAX_PATH, L"%s\\*.*", dirPath);
+static void GrepSearchDirectory(const wchar_t* dirPath, const wchar_t* patterns, const wchar_t* findText, BOOL matchCase, BOOL wholeWord, int depth = 0) {
+    if (!dirPath || depth > 64) return;
+    size_t searchCap = wcslen(dirPath) + 8;
+    wchar_t* searchSpec = (wchar_t*)malloc(searchCap * sizeof(wchar_t));
+    if (!searchSpec) return;
+    if (swprintf_s(searchSpec, searchCap, L"%s\\*.*", dirPath) < 0) {
+        free(searchSpec);
+        return;
+    }
 
     WIN32_FIND_DATAW ffd;
     HANDLE hFind = FindFirstFileW(searchSpec, &ffd);
+    free(searchSpec);
     if (hFind == INVALID_HANDLE_VALUE) return;
 
     do {
         if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 
-        wchar_t fullPath[MAX_PATH];
-        swprintf_s(fullPath, MAX_PATH, L"%s\\%s", dirPath, ffd.cFileName);
-
-        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            GrepSearchDirectory(fullPath, patterns, findText, matchCase, wholeWord);
-        } else {
-            if (MatchesWildcard(ffd.cFileName, patterns)) {
-                SearchFileContent(fullPath, findText, matchCase, wholeWord);
+        size_t fullCap = wcslen(dirPath) + wcslen(ffd.cFileName) + 4;
+        wchar_t* fullPath = (wchar_t*)malloc(fullCap * sizeof(wchar_t));
+        if (!fullPath) continue;
+        if (swprintf_s(fullPath, fullCap, L"%s\\%s", dirPath, ffd.cFileName) >= 0) {
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                GrepSearchDirectory(fullPath, patterns, findText, matchCase, wholeWord, depth + 1);
+            } else {
+                if (MatchesWildcard(ffd.cFileName, patterns)) {
+                    SearchFileContent(fullPath, findText, matchCase, wholeWord);
+                }
             }
         }
+        free(fullPath);
     } while (FindNextFileW(hFind, &ffd));
 
     FindClose(hFind);
@@ -4387,16 +5171,27 @@ static void NavigateToResultLine(const wchar_t* resultText) {
     s->caret.row = targetRow;
     s->caret.col = 0;
     s->preferredCol = 0;
+    s->hasPreferredVisCol = FALSE;
     ClearSelection(s);
 
     RECT rc;
     GetClientRect(g_hwndEditor, &rc);
     int visibleLines = (rc.bottom > 0 && s->charHeight > 0) ? (rc.bottom / s->charHeight) : 1;
-    int centerRow = targetRow - (visibleLines / 2);
+    int targetVisRow = targetRow;
+    int totalLines = s->lineCount;
+    if (s->wordWrap) {
+        int wrapCols = GetWrapCols(g_hwndEditor, s);
+        if (wrapCols > 0) {
+            int tmpCol = 0;
+            LogicalToVisual(s, wrapCols, s->caret, &targetVisRow, &tmpCol);
+            totalLines = GetTotalVisualLines(s, wrapCols);
+        }
+    }
+    int centerRow = targetVisRow - (visibleLines / 2);
     if (centerRow < 0) centerRow = 0;
 
     s->scrollY = centerRow * s->charHeight;
-    int maxScroll = (s->lineCount - visibleLines) * s->charHeight;
+    int maxScroll = (totalLines - visibleLines) * s->charHeight;
     if (maxScroll < 0) maxScroll = 0;
     if (s->scrollY > maxScroll) s->scrollY = maxScroll;
     s->scrollX = 0;
@@ -5138,12 +5933,40 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         SelectClipRgn(memDC, textRgn);
         DeleteObject(textRgn);
 
-        int y = -s->scrollY;
-        for (int i = 0; i < s->lineCount; i++) {
-            if (y + s->charHeight >= 0 && y < rc.bottom) {
-                PaintSyntaxLine(memDC, s, i, y, &rc, theme, activeBlockIdx);
+        int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+        int charH = (s->charHeight > 0) ? s->charHeight : 18;
+        BOOL useWrapPaint = (s->wordWrap && wrapCols > 0 && EnsureWrapCache(s, wrapCols));
+
+        if (useWrapPaint) {
+            int firstVisRow = (s->scrollY > 0) ? (s->scrollY / charH) : 0;
+            int lastVisRow = (s->scrollY + rc.bottom) / charH + 1;
+            int startRow = 0, startSub = 0;
+            VisualRowToLogical(s, wrapCols, firstVisRow, &startRow, &startSub);
+            int curVisRow = s->wrapRowOffsets[startRow];
+
+            for (int i = startRow; i < s->lineCount && curVisRow <= lastVisRow; i++) {
+                Line* line = &s->lines[i];
+                size_t segStart = 0;
+                int subRow = 0;
+                do {
+                    size_t segEnd = GetNextWrapBreak(line->text, line->length, segStart, wrapCols);
+                    int drawY = (curVisRow * charH) - s->scrollY;
+                    if (drawY + charH >= 0 && drawY < rc.bottom) {
+                        PaintSyntaxLineRange(memDC, s, i, drawY, &rc, theme, activeBlockIdx, segStart, segEnd, subRow == 0, TRUE);
+                    }
+                    segStart = segEnd;
+                    subRow++;
+                    curVisRow++;
+                } while (segStart < line->length && curVisRow <= lastVisRow);
             }
-            y += s->charHeight;
+        } else {
+            int y = -s->scrollY;
+            for (int i = 0; i < s->lineCount; i++) {
+                if (y + s->charHeight >= 0 && y < rc.bottom) {
+                    PaintSyntaxLine(memDC, s, i, y, &rc, theme, activeBlockIdx);
+                }
+                y += s->charHeight;
+            }
         }
 
         SelectClipRgn(memDC, NULL);
@@ -5162,16 +5985,36 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             DeleteObject(borderPen);
 
             SetBkMode(memDC, TRANSPARENT);
-            y = -s->scrollY;
-            for (int i = 0; i < s->lineCount; i++) {
-                if (y + s->charHeight >= 0 && y < rc.bottom) {
-                    wchar_t lineNumStr[16];
-                    wsprintf(lineNumStr, L"%d", i + 1);
-                    SetTextColor(memDC, theme->gutterText);
-                    RECT numRc = { 0, y, s->gutterWidth - s->charWidth, y + s->charHeight };
-                    DrawTextW(memDC, lineNumStr, -1, &numRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            if (useWrapPaint) {
+                int firstVisRow = (s->scrollY > 0) ? (s->scrollY / charH) : 0;
+                int lastVisRow = (s->scrollY + rc.bottom) / charH + 1;
+                int startRow = 0, startSub = 0;
+                VisualRowToLogical(s, wrapCols, firstVisRow, &startRow, &startSub);
+
+                for (int i = startRow; i < s->lineCount; i++) {
+                    int visRow = s->wrapRowOffsets[i];
+                    if (visRow > lastVisRow) break;
+                    int drawY = (visRow * charH) - s->scrollY;
+                    if (drawY + charH >= 0 && drawY < rc.bottom) {
+                        wchar_t lineNumStr[16];
+                        wsprintf(lineNumStr, L"%d", i + 1);
+                        SetTextColor(memDC, theme->gutterText);
+                        RECT numRc = { 0, drawY, s->gutterWidth - s->charWidth, drawY + charH };
+                        DrawTextW(memDC, lineNumStr, -1, &numRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                    }
                 }
-                y += s->charHeight;
+            } else {
+                int y = -s->scrollY;
+                for (int i = 0; i < s->lineCount; i++) {
+                    if (y + s->charHeight >= 0 && y < rc.bottom) {
+                        wchar_t lineNumStr[16];
+                        wsprintf(lineNumStr, L"%d", i + 1);
+                        SetTextColor(memDC, theme->gutterText);
+                        RECT numRc = { 0, y, s->gutterWidth - s->charWidth, y + s->charHeight };
+                        DrawTextW(memDC, lineNumStr, -1, &numRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                    }
+                    y += s->charHeight;
+                }
             }
         }
 
@@ -5189,6 +6032,7 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     case WM_LBUTTONDOWN: {
       
         s->isCtrlSolo = FALSE;
+        s->hasPreferredVisCol = FALSE;
       
         SetFocus(hwnd);
         int x = GET_X_LPARAM(lParam);
@@ -5199,6 +6043,13 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             s->isMouseDown = TRUE;
             SetTimer(hwnd, IDT_AUTOSCROLL, 40, NULL);
             int clickRow = (y + s->scrollY) / s->charHeight;
+            if (s->wordWrap) {
+                int wrapCols = GetWrapCols(hwnd, s);
+                if (wrapCols > 0) {
+                    int subRow = 0;
+                    VisualRowToLogical(s, wrapCols, clickRow, &clickRow, &subRow);
+                }
+            }
             if (clickRow < 0) clickRow = 0;
             if (clickRow >= s->lineCount) clickRow = s->lineCount - 1;
 
@@ -5339,6 +6190,13 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         if (s->isMouseDown) {
             if (s->isGutterSelecting) {
                 int curRow = (y + s->scrollY) / s->charHeight;
+                if (s->wordWrap) {
+                    int wrapCols = GetWrapCols(hwnd, s);
+                    if (wrapCols > 0) {
+                        int subRow = 0;
+                        VisualRowToLogical(s, wrapCols, curRow, &curRow, &subRow);
+                    }
+                }
                 if (curRow < 0) curRow = 0;
                 if (curRow >= s->lineCount) curRow = s->lineCount - 1;
 
@@ -5373,33 +6231,44 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (s->scrollY < 0) s->scrollY = 0;
                 scrolled = TRUE;
             } else if (pt.y > rc.bottom) {
-                int maxScroll = (s->lineCount - (s->visibleLines > 0 ? s->visibleLines : 1)) * s->charHeight;
+                int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+                int totalLines = (s->wordWrap && wrapCols > 0) ? GetTotalVisualLines(s, wrapCols) : s->lineCount;
+                int maxScroll = (totalLines - (s->visibleLines > 0 ? s->visibleLines : 1)) * s->charHeight;
                 if (maxScroll < 0) maxScroll = 0;
                 s->scrollY += s->charHeight;
                 if (s->scrollY > maxScroll) s->scrollY = maxScroll;
                 scrolled = TRUE;
             }
 
-            int leftBound = s->gutterWidth + TEXT_MARGIN_X;
-            if (pt.x < leftBound && s->scrollX > 0) {
-                s->scrollX -= 2;
-                if (s->scrollX < 0) s->scrollX = 0;
-                scrolled = TRUE;
-            } else if (pt.x > rc.right) {
-                int clientW = rc.right - (s->gutterWidth + TEXT_MARGIN_X);
-                int charW = (s->charWidth > 0) ? s->charWidth : 8;
-                int64_t visCols = (clientW > 0 && charW > 0) ? (clientW / charW) : 1;
-                int64_t maxScrollX = s->maxCols - visCols + 5;
-                if (maxScrollX < 0) maxScrollX = 0;
-                s->scrollX += 2;
-                if (s->scrollX > maxScrollX) s->scrollX = maxScrollX;
-                scrolled = TRUE;
+            if (!s->wordWrap) {
+                int leftBound = s->gutterWidth + TEXT_MARGIN_X;
+                if (pt.x < leftBound && s->scrollX > 0) {
+                    s->scrollX -= 2;
+                    if (s->scrollX < 0) s->scrollX = 0;
+                    scrolled = TRUE;
+                } else if (pt.x > rc.right) {
+                    int clientW = rc.right - (s->gutterWidth + TEXT_MARGIN_X);
+                    int charW = (s->charWidth > 0) ? s->charWidth : 8;
+                    int64_t visCols = (clientW > 0 && charW > 0) ? (clientW / charW) : 1;
+                    int64_t maxScrollX = s->maxCols - visCols + 5;
+                    if (maxScrollX < 0) maxScrollX = 0;
+                    s->scrollX += 2;
+                    if (s->scrollX > maxScrollX) s->scrollX = maxScrollX;
+                    scrolled = TRUE;
+                }
             }
 
             if (scrolled || pt.y < 0 || pt.y > rc.bottom) {
                 if (s->isDraggingText) s->dragDropPos = ScreenToTextPos(s, pt.x, pt.y);
                 else if (s->isGutterSelecting) {
                     int curRow = (pt.y + s->scrollY) / s->charHeight;
+                    if (s->wordWrap) {
+                        int wrapCols = GetWrapCols(hwnd, s);
+                        if (wrapCols > 0) {
+                            int subRow = 0;
+                            VisualRowToLogical(s, wrapCols, curRow, &curRow, &subRow);
+                        }
+                    }
                     if (curRow < 0) curRow = 0;
                     if (curRow >= s->lineCount) curRow = s->lineCount - 1;
 
@@ -5651,13 +6520,10 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             InvalidateRect(g_hwndEditor, NULL, TRUE);
             break;
         case IDM_VIEW_LINENUMBERS:
-            s->showLineNumbers = !s->showLineNumbers;
-            CheckMenuItem(GetMenu(s->hwndMain), IDM_VIEW_LINENUMBERS, s->showLineNumbers ? MF_CHECKED : MF_UNCHECKED);
-            SaveSettingsToIni(s->hwndMain, s);
-            RecalculateGutter(s);
-            UpdateScrollbars(hwnd, s);
-            UpdateCaret(hwnd, s);
-            InvalidateRect(hwnd, NULL, TRUE);
+            ToggleLineNumbers(hwnd, s);
+            break;
+        case IDM_VIEW_WORDWRAP:
+            ToggleWordWrap(hwnd, s);
             break;
         case IDM_INDENT_SIZE_2:
         case IDM_INDENT_SIZE_4:
@@ -5827,31 +6693,96 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case VK_PRIOR: {
             int linesToJump = s->visibleLines > 1 ? s->visibleLines : 1;
-            s->caret.row -= linesToJump;
-            if (s->caret.row < 0) s->caret.row = 0;
-            if ((size_t)s->caret.col > s->lines[s->caret.row].length) s->caret.col = (int64_t)s->lines[s->caret.row].length;
-            s->preferredCol = s->caret.col;
-            s->scrollY -= linesToJump * s->charHeight;
-            if (s->scrollY < 0) s->scrollY = 0;
+            int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+            if (s->wordWrap && wrapCols > 0) {
+                int curVisRow = 0, curVisCol = 0;
+                LogicalToVisual(s, wrapCols, s->caret, &curVisRow, &curVisCol);
+                if (!s->hasPreferredVisCol) {
+                    s->preferredVisCol = curVisCol;
+                    s->hasPreferredVisCol = TRUE;
+                }
+                int targetVisRow = curVisRow - linesToJump;
+                if (targetVisRow < 0) targetVisRow = 0;
+                int targetRow = 0, targetSub = 0;
+                VisualRowToLogical(s, wrapCols, targetVisRow, &targetRow, &targetSub);
+                size_t segStart = 0, segEnd = 0;
+                GetLineSegment(s, wrapCols, targetRow, targetSub, &segStart, &segEnd);
+                size_t segLen = segEnd - segStart;
+                int desired = s->preferredVisCol;
+                s->caret.row = targetRow;
+                if (segEnd < s->lines[targetRow].length) {
+                    if (segLen == 0) s->caret.col = (int64_t)segStart;
+                    else if ((size_t)desired >= segLen) s->caret.col = (int64_t)(segEnd - 1);
+                    else s->caret.col = (int64_t)(segStart + (size_t)desired);
+                } else {
+                    if ((size_t)desired > segLen) desired = (int)segLen;
+                    s->caret.col = (int64_t)(segStart + (size_t)desired);
+                }
+                s->preferredCol = s->caret.col;
+                s->scrollY -= linesToJump * s->charHeight;
+                if (s->scrollY < 0) s->scrollY = 0;
+            } else {
+                s->caret.row -= linesToJump;
+                if (s->caret.row < 0) s->caret.row = 0;
+                if ((size_t)s->caret.col > s->lines[s->caret.row].length) s->caret.col = (int64_t)s->lines[s->caret.row].length;
+                s->preferredCol = s->caret.col;
+                s->scrollY -= linesToJump * s->charHeight;
+                if (s->scrollY < 0) s->scrollY = 0;
+            }
             if (!shift) ClearSelection(s);
             break;
         }
 
         case VK_NEXT: {
             int linesToJump = s->visibleLines > 1 ? s->visibleLines : 1;
-            s->caret.row += linesToJump;
-            if (s->caret.row >= s->lineCount) s->caret.row = s->lineCount - 1;
-            if ((size_t)s->caret.col > s->lines[s->caret.row].length) s->caret.col = (int64_t)s->lines[s->caret.row].length;
-            s->preferredCol = s->caret.col;
-            s->scrollY -= linesToJump * s->charHeight;
-            int maxScroll = (s->lineCount - (s->visibleLines > 0 ? s->visibleLines : 1)) * s->charHeight;
-            if (maxScroll < 0) maxScroll = 0;
-            if (s->scrollY > maxScroll) s->scrollY = maxScroll;
+            int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+            if (s->wordWrap && wrapCols > 0) {
+                int curVisRow = 0, curVisCol = 0;
+                LogicalToVisual(s, wrapCols, s->caret, &curVisRow, &curVisCol);
+                if (!s->hasPreferredVisCol) {
+                    s->preferredVisCol = curVisCol;
+                    s->hasPreferredVisCol = TRUE;
+                }
+                int totalVis = GetTotalVisualLines(s, wrapCols);
+                int targetVisRow = curVisRow + linesToJump;
+                if (targetVisRow >= totalVis) targetVisRow = totalVis - 1;
+                int targetRow = 0, targetSub = 0;
+                VisualRowToLogical(s, wrapCols, targetVisRow, &targetRow, &targetSub);
+                size_t segStart = 0, segEnd = 0;
+                GetLineSegment(s, wrapCols, targetRow, targetSub, &segStart, &segEnd);
+                size_t segLen = segEnd - segStart;
+                int desired = s->preferredVisCol;
+                s->caret.row = targetRow;
+                if (segEnd < s->lines[targetRow].length) {
+                    if (segLen == 0) s->caret.col = (int64_t)segStart;
+                    else if ((size_t)desired >= segLen) s->caret.col = (int64_t)(segEnd - 1);
+                    else s->caret.col = (int64_t)(segStart + (size_t)desired);
+                } else {
+                    if ((size_t)desired > segLen) desired = (int)segLen;
+                    s->caret.col = (int64_t)(segStart + (size_t)desired);
+                }
+                s->preferredCol = s->caret.col;
+                s->scrollY += linesToJump * s->charHeight;
+                int maxScroll = (totalVis - (s->visibleLines > 0 ? s->visibleLines : 1)) * s->charHeight;
+                if (maxScroll < 0) maxScroll = 0;
+                if (s->scrollY > maxScroll) s->scrollY = maxScroll;
+            } else {
+                s->caret.row += linesToJump;
+                if (s->caret.row >= s->lineCount) s->caret.row = s->lineCount - 1;
+                if ((size_t)s->caret.col > s->lines[s->caret.row].length) s->caret.col = (int64_t)s->lines[s->caret.row].length;
+                s->preferredCol = s->caret.col;
+                s->scrollY += linesToJump * s->charHeight;
+                int maxScroll = (s->lineCount - (s->visibleLines > 0 ? s->visibleLines : 1)) * s->charHeight;
+                if (maxScroll < 0) maxScroll = 0;
+                if (s->scrollY < 0) s->scrollY = 0;
+                if (s->scrollY > maxScroll) s->scrollY = maxScroll;
+            }
             if (!shift) ClearSelection(s);
             break;
         }
 
         case VK_LEFT:
+            s->hasPreferredVisCol = FALSE;
             if (ctrl) {
                 Line* cur = &s->lines[s->caret.row];
                 size_t c = (size_t)s->caret.col;
@@ -5874,6 +6805,7 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             break;
 
         case VK_RIGHT:
+            s->hasPreferredVisCol = FALSE;
             if (ctrl) {
                 Line* cur = &s->lines[s->caret.row];
                 size_t c = (size_t)s->caret.col;
@@ -5896,25 +6828,95 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (!shift) ClearSelection(s);
             break;
 
-        case VK_UP:
-            if (s->caret.row > 0) {
+        case VK_UP: {
+            int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+            if (s->wordWrap && wrapCols > 0) {
+                int curVisRow = 0, curVisCol = 0;
+                LogicalToVisual(s, wrapCols, s->caret, &curVisRow, &curVisCol);
+                if (!s->hasPreferredVisCol) {
+                    s->preferredVisCol = curVisCol;
+                    s->hasPreferredVisCol = TRUE;
+                }
+                if (curVisRow > 0) {
+                    int targetRow = 0, targetSub = 0;
+                    VisualRowToLogical(s, wrapCols, curVisRow - 1, &targetRow, &targetSub);
+                    size_t segStart = 0, segEnd = 0;
+                    GetLineSegment(s, wrapCols, targetRow, targetSub, &segStart, &segEnd);
+                    size_t segLen = segEnd - segStart;
+                    int desired = s->preferredVisCol;
+                    s->caret.row = targetRow;
+                    if (segEnd < s->lines[targetRow].length) {
+                        if (segLen == 0) s->caret.col = (int64_t)segStart;
+                        else if ((size_t)desired >= segLen) s->caret.col = (int64_t)(segEnd - 1);
+                        else s->caret.col = (int64_t)(segStart + (size_t)desired);
+                    } else {
+                        if ((size_t)desired > segLen) desired = (int)segLen;
+                        s->caret.col = (int64_t)(segStart + (size_t)desired);
+                    }
+                    s->preferredCol = s->caret.col;
+                }
+            } else if (s->caret.row > 0) {
                 s->caret.row--;
                 s->caret.col = s->preferredCol;
                 if ((size_t)s->caret.col > s->lines[s->caret.row].length) s->caret.col = (int64_t)s->lines[s->caret.row].length;
             }
             if (!shift) ClearSelection(s);
             break;
+        }
 
-        case VK_DOWN:
-            if (s->caret.row + 1 < s->lineCount) {
+        case VK_DOWN: {
+            int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+            if (s->wordWrap && wrapCols > 0) {
+                int curVisRow = 0, curVisCol = 0;
+                LogicalToVisual(s, wrapCols, s->caret, &curVisRow, &curVisCol);
+                if (!s->hasPreferredVisCol) {
+                    s->preferredVisCol = curVisCol;
+                    s->hasPreferredVisCol = TRUE;
+                }
+                int totalVis = GetTotalVisualLines(s, wrapCols);
+                if (curVisRow + 1 < totalVis) {
+                    int targetRow = 0, targetSub = 0;
+                    VisualRowToLogical(s, wrapCols, curVisRow + 1, &targetRow, &targetSub);
+                    size_t segStart = 0, segEnd = 0;
+                    GetLineSegment(s, wrapCols, targetRow, targetSub, &segStart, &segEnd);
+                    size_t segLen = segEnd - segStart;
+                    int desired = s->preferredVisCol;
+                    s->caret.row = targetRow;
+                    if (segEnd < s->lines[targetRow].length) {
+                        if (segLen == 0) s->caret.col = (int64_t)segStart;
+                        else if ((size_t)desired >= segLen) s->caret.col = (int64_t)(segEnd - 1);
+                        else s->caret.col = (int64_t)(segStart + (size_t)desired);
+                    } else {
+                        if ((size_t)desired > segLen) desired = (int)segLen;
+                        s->caret.col = (int64_t)(segStart + (size_t)desired);
+                    }
+                    s->preferredCol = s->caret.col;
+                }
+            } else if (s->caret.row + 1 < s->lineCount) {
                 s->caret.row++;
                 s->caret.col = s->preferredCol;
                 if ((size_t)s->caret.col > s->lines[s->caret.row].length) s->caret.col = (int64_t)s->lines[s->caret.row].length;
             }
             if (!shift) ClearSelection(s);
             break;
+        }
 
         case VK_HOME: {
+            s->hasPreferredVisCol = FALSE;
+            int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+            if (s->wordWrap && wrapCols > 0 && EnsureWrapCache(s, wrapCols)) {
+                int visRow = 0, visCol = 0;
+                LogicalToVisual(s, wrapCols, s->caret, &visRow, &visCol);
+                int subRow = visRow - s->wrapRowOffsets[s->caret.row];
+                size_t segStart = 0, segEnd = 0;
+                GetLineSegment(s, wrapCols, s->caret.row, subRow, &segStart, &segEnd);
+                if (subRow > 0) {
+                    s->caret.col = (int64_t)segStart;
+                    s->preferredCol = s->caret.col;
+                    if (!shift) ClearSelection(s);
+                    break;
+                }
+            }
             Line* cur = &s->lines[s->caret.row];
             size_t firstChar = 0;
             while (firstChar < cur->length && (cur->text[firstChar] == L' ' || cur->text[firstChar] == L'\t')) firstChar++;
@@ -5927,6 +6929,21 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case VK_END: {
+            s->hasPreferredVisCol = FALSE;
+            int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+            if (s->wordWrap && wrapCols > 0 && EnsureWrapCache(s, wrapCols)) {
+                int visRow = 0, visCol = 0;
+                LogicalToVisual(s, wrapCols, s->caret, &visRow, &visCol);
+                int subRow = visRow - s->wrapRowOffsets[s->caret.row];
+                size_t segStart = 0, segEnd = 0;
+                GetLineSegment(s, wrapCols, s->caret.row, subRow, &segStart, &segEnd);
+                if (segEnd < s->lines[s->caret.row].length) {
+                    s->caret.col = (segEnd > segStart) ? (int64_t)(segEnd - 1) : (int64_t)segStart;
+                    s->preferredCol = s->caret.col;
+                    if (!shift) ClearSelection(s);
+                    break;
+                }
+            }
             Line* cur = &s->lines[s->caret.row];
             size_t lastChar = cur->length;
             while (lastChar > 0 && (cur->text[lastChar - 1] == L' ' || cur->text[lastChar - 1] == L'\t')) lastChar--;
@@ -5938,6 +6955,7 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case VK_DELETE:
+            s->hasPreferredVisCol = FALSE;
             if (HasSelection(s)) {
                 Editor_DeleteSelection(s);
             } else {
@@ -5981,6 +6999,7 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         wchar_t ch = (wchar_t)wParam;
         
         if (ch < 32 && ch != L'\r' && ch != L'\t' && ch != L'\b') return 0;
+        s->hasPreferredVisCol = FALSE;
 
         if (HasSelection(s)) {
             Editor_DeleteSelection(s);
@@ -6161,7 +7180,9 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         s->scrollY -= (delta / WHEEL_DELTA) * (s->charHeight * 3);
-        int maxScroll = (s->lineCount - (s->visibleLines > 0 ? s->visibleLines : 1)) * s->charHeight;
+        int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+        int totalLines = (s->wordWrap && wrapCols > 0) ? GetTotalVisualLines(s, wrapCols) : s->lineCount;
+        int maxScroll = (totalLines - (s->visibleLines > 0 ? s->visibleLines : 1)) * s->charHeight;
         if (maxScroll < 0) maxScroll = 0;
         if (s->scrollY < 0) s->scrollY = 0;
         if (s->scrollY > maxScroll) s->scrollY = maxScroll;
@@ -6173,6 +7194,10 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_HSCROLL: {
+        if (s->wordWrap) {
+            s->scrollX = 0;
+            return 0;
+        }
         SCROLLINFO si;
         ZeroMemory(&si, sizeof(si));
         si.cbSize = sizeof(si);
@@ -6237,7 +7262,8 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         GetScrollInfo(hwnd, SB_VERT, &si);
 
         int charH = (s->charHeight > 0) ? s->charHeight : 18;
-        int totalLines = s->lineCount;
+        int wrapCols = s->wordWrap ? GetWrapCols(hwnd, s) : 0;
+        int totalLines = (s->wordWrap && wrapCols > 0) ? GetTotalVisualLines(s, wrapCols) : s->lineCount;
         int curLinePos = (charH > 0) ? (s->scrollY / charH) : 0;
         int visLines = (s->visibleLines > 0) ? s->visibleLines : 1;
 
@@ -6259,7 +7285,11 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (totalLines <= MAX_SCROLL_UNITS) {
                 curLinePos = si.nTrackPos;
             } else {
-                curLinePos = (int)((double)si.nTrackPos * totalLines / MAX_SCROLL_UNITS);
+                int maxPos = totalLines - visLines;
+                if (maxPos < 0) maxPos = 0;
+                double trackRange = (double)(MAX_SCROLL_UNITS - (int)si.nPage + 1);
+                if (trackRange <= 0.0) trackRange = 1.0;
+                curLinePos = (int)((double)si.nTrackPos * (double)maxPos / trackRange);
             }
             break;
         }
@@ -6278,14 +7308,51 @@ static LRESULT CALLBACK CustomEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         return 0;
     }
 
-    case WM_SIZE:
-        UpdateScrollbars(hwnd, s);
-        UpdateCaret(hwnd, s);
+    case WM_SIZE: {
+        if (s->wordWrap) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            if (wParam == SIZE_MINIMIZED || rc.right <= 0 || rc.bottom <= 0) {
+                return 0;
+            }
+            int oldCharH = (s->charHeight > 0) ? s->charHeight : 18;
+            int oldVisLines = (s->visibleLines > 0) ? s->visibleLines : 1;
+            int newWrapCols = GetWrapCols(hwnd, s);
+            if (newWrapCols > 0) {
+                BOOL hadOldCaretAnchor = FALSE;
+                int oldCaretScreenY = 0;
+                int topLogRow = 0;
+                int topSubRow = 0;
+                CaptureWrapAnchor(s, oldCharH, &hadOldCaretAnchor, &oldCaretScreenY, &topLogRow, &topSubRow);
+
+                BOOL needsRewrap = s->wrapCacheDirty || newWrapCols != s->wrapCacheCols ||
+                                   s->wrapCacheLineCount != s->lineCount || !s->wrapRowOffsets;
+                BOOL caretOutOfHeight = hadOldCaretAnchor &&
+                                        (oldCaretScreenY >= 0 && oldCaretScreenY < (oldVisLines + 1) * oldCharH) &&
+                                        (oldCaretScreenY + oldCharH > rc.bottom);
+                if (needsRewrap || caretOutOfHeight) {
+                    AnchorScrollOnWrapChange(hwnd, s, newWrapCols, hadOldCaretAnchor,
+                                             oldCaretScreenY, oldCharH, oldVisLines,
+                                             topLogRow, topSubRow);
+                }
+            }
+            UpdateScrollbars(hwnd, s);
+            UpdateCaret(hwnd, s);
+            InvalidateRect(hwnd, NULL, FALSE);
+        } else {
+            UpdateScrollbars(hwnd, s);
+            UpdateCaret(hwnd, s);
+        }
         return 0;
+    }
 
     case WM_NCDESTROY:
         UndoStack_Clear(&s->undoStack);
         UndoStack_Clear(&s->redoStack);
+        if (s->wrapRowOffsets) {
+            free(s->wrapRowOffsets);
+            s->wrapRowOffsets = NULL;
+        }
         if (s->blocks) {
             free(s->blocks);
             s->blocks = NULL;
@@ -6492,6 +7559,7 @@ static HMENU CreateAppMenu(EditorState* s) {
 
     AppendMenuW(hViewMenu, MF_STRING | (s && s->showBraceMatch ? MF_CHECKED : MF_UNCHECKED), IDM_VIEW_BRACES, L"&Highlight Matching Braces");
     AppendMenuW(hViewMenu, MF_STRING | (s && s->showLineNumbers ? MF_CHECKED : MF_UNCHECKED), IDM_VIEW_LINENUMBERS, L"&Line Numbers");
+    AppendMenuW(hViewMenu, MF_STRING | (s && s->wordWrap ? MF_CHECKED : MF_UNCHECKED), IDM_VIEW_WORDWRAP, L"&Word Wrap");
     AppendMenuW(hViewMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hViewMenu, MF_STRING | (s && s->showStatusBar ? MF_CHECKED : MF_UNCHECKED), IDM_VIEW_STATUSBAR, L"&Status Bar");
 
@@ -6652,13 +7720,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             InvalidateRect(g_hwndEditor, NULL, TRUE);
             break;
         case IDM_VIEW_LINENUMBERS:
-            s->showLineNumbers = !s->showLineNumbers;
-            CheckMenuItem(GetMenu(s->hwndMain), IDM_VIEW_LINENUMBERS, s->showLineNumbers ? MF_CHECKED : MF_UNCHECKED);
-            SaveSettingsToIni(s->hwndMain, s);
-            RecalculateGutter(s);
-            UpdateScrollbars(g_hwndEditor, s);
-            UpdateCaret(g_hwndEditor, s);
-            InvalidateRect(g_hwndEditor, NULL, TRUE);
+            ToggleLineNumbers(g_hwndEditor, s);
+            break;
+        case IDM_VIEW_WORDWRAP:
+            ToggleWordWrap(g_hwndEditor, s);
             break;
         case IDM_VIEW_STATUSBAR: {
             s->showStatusBar = !s->showStatusBar;
